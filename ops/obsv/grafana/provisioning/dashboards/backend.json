@@ -1,0 +1,54 @@
+{
+    "title": "Genassista Backend - MVP Observability",
+    "timezone": "browser",
+    "panels": [
+      {
+        "type": "stat",
+        "title": "RPS (1m)",
+        "gridPos": { "x": 0, "y": 0, "w": 6, "h": 5 },
+        "targets": [
+          {
+            "datasource": "Loki",
+            "expr": "sum(rate({app=\"genassista-backend\"} |= \"\\\"method\\\"\" [1m]))"
+          }
+        ]
+      },
+      {
+        "type": "stat",
+        "title": "5xx-andel (5m, %)",
+        "gridPos": { "x": 6, "y": 0, "w": 6, "h": 5 },
+        "targets": [
+          {
+            "datasource": "Loki",
+            "expr": "100 * sum(rate({app=\"genassista-backend\"} | json | status >= 500 [5m])) / sum(rate({app=\"genassista-backend\"} | json [5m]))"
+          }
+        ]
+      },
+      {
+        "type": "stat",
+        "title": "Event count /min",
+        "gridPos": { "x": 0, "y": 5, "w": 6, "h": 5 },
+        "targets": [
+          {
+            "datasource": "Loki",
+            "expr": "sum(rate({app=\"genassista-backend\"} |= \"[event]\" [1m]))"
+          }
+        ]
+      },
+      {
+        "type": "stat",
+        "title": "p95 latency (5m, ms)",
+        "gridPos": { "x": 6, "y": 5, "w": 6, "h": 5 },
+        "targets": [
+          {
+            "datasource": "Loki",
+            "expr": "quantile_over_time(0.95, {app=\"genassista-backend\"} | json | unwrap durationMs [5m])"
+          }
+        ]
+      }
+    ],
+    "overwrite": true,
+    "schemaVersion": 38,
+    "version": 1
+  }
+  

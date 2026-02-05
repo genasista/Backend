@@ -1,0 +1,1387 @@
+# -----------------------------------------------------------------------------
+# Genassista OpenAPI contract (sandbox)
+# - Source of truth for schemas/responses/headers/security
+# - Update this file, then regenerate TS types:
+#     npx openapi-typescript api/contracts/openapi.yml -o src/contracts/openapi/types.d.ts
+# - Keep ERROR_CODES and response shapes in sync with src/core/http/response.ts
+# - Swagger served at /docs; raw spec at /openapi.json
+# -----------------------------------------------------------------------------
+
+
+openapi: 3.1.0
+info:
+  title: Genassista API Docs
+  version: 0.2.0
+  description: |
+    **What it is**
+    A vendor-neutral API for reading *Courses, Users, Assignments, Grades* and creating *Submissions*.
+    LMS-specific data is preserved losslessly under `meta.lms.fields`.
+    
+    **NEW: AI Integration Features**
+    - AI-powered submission analysis
+    - Exam question generation
+    - Teaching material generation
+
+
+    **Authentication**
+    - Send an API key in **`X-Api-Key`** (or **`Ocp-Apim-Subscription-Key`** when using APIM).
+    - Missing key → **401 Unauthorized**. Invalid key → **403 Forbidden**.
+
+
+    **Rate limiting**
+    - Enforced per API key (default `RATE_LIMIT_PER_MINUTE`).
+    - On exceed: **429 Too Many Requests** with **`Retry-After`** (seconds).
+
+
+    **CORS**
+    - Preflight (OPTIONS) allowed for approved origins and headers
+      (`X-Api-Key`, `Ocp-Apim-Subscription-Key`, `X-Data-Mode`, `X-Correlation-Id`).
+    - Exposed response headers: **`X-Correlation-Id`**, **`X-Next-Cursor`**, **`Retry-After`**.
+
+
+    **Correlation**
+    - Optional request header **`X-Correlation-Id`**. If omitted, the gateway generates one.
+    - Echoed on every response as **`X-Correlation-Id`**.
+
+
+    **Data mode**
+    - Optional **`X-Data-Mode`**: `sandbox` (default) or `live`. Echoed back on responses.
+
+
+    **Errors**
+    - All non-2xx responses share the following structure:
+      { "code": "BadRequest|Unauthorized|Forbidden|NotFound|RateLimited|InternalError", "message": "string", "correlationId": "string" }
+
+
+    **Pagination**
+    - List endpoints accept **`cursor`** (opaque base64url) and **`pageSize`** (1–200).
+    - Next page cursor is returned in **`X-Next-Cursor`**.
+
+
+    **Submissions**
+    - `POST /submissions` accepts either:
+      - `multipart/form-data` with **`file`** (pdf, docx, jpg, png; max 10 MB), or
+      - a plain text body field **`editorText`**.
+    - Response indicates parsing/OCR status: `parsed` vs `pending_ocr`.
+
+
+    **Stability**
+    - This is a sandbox contract; fields may evolve. The lossless surface under `meta.lms.fields`
+      ensures vendor-specific details are not dropped.
+
+
+servers:
+  - url: http://localhost:3001
+    description: Local development
+  # - url: https://<apim-name>.azure-api.net
+  #   description: Sandbox via APIM
+
+
+security:
+  - ApiKeyAuth: []   # accepts Ocp-Apim-Subscription-Key
+  - XApiKeyAuth: []  # OR accepts X-Api-Key
+
+
+tags:
+  - name: System
+  - name: Courses
+  - name: Users
+  - name: Assignments
+  - name: Grades
+  - name: Submissions
+  - name: AI Analysis
+  - name: Exams
+  - name: Teaching Materials
+  - name: Admin  
+
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Health (liveness)
+      description: |
+        Returns process liveness and UTC timestamps. Public; no authentication required.
+      security: []  # public
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, appTimeUtc]
+                properties:
+                  ok:
+                    type: boolean
+                    const: true
+                  connector:
+                    type: string
+                    nullable: true
+                    description: Echo of the x-connector header when provided
+                  appTimeUtc:
+                    type: string
+                    format: date-time
+                  dbTimeUtc:
+                    type: string
+                    format: date-time
+                    nullable: true
+  /ready:
+    get:
+      tags: [System]
+      summary: Readiness
+      description: |
+        Returns 200 when core dependencies are OK; 503 otherwise. Public; no authentication required.
+      security: []  # public
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  details:
+                    type: object
+                    additionalProperties: true
+        "503":
+          description: Not ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+               
+  /api/admin/ping:
+    get:
+      tags: [Admin]
+      security:
+        # Option A: Bearer + APIM key
+        - bearerAuth: []
+          ApiKeyAuth: []
+        # OR Option B: Bearer + X-Api-Key
+        - bearerAuth: []
+          XApiKeyAuth: []
+      summary: Admin ping
+      responses:
+        "200": { description: OK }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+
+
+  # ==== AI Analysis (SCRUM-28) ====
+  /api/ai/health:
+    get:
+      tags: [AI Analysis]
+      summary: AI service health check
+      description: Checks connectivity to Python AI API
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  python_api: { type: string, example: "reachable" }
+                  mock_mode: { type: boolean }
+                  result: { type: string, example: "ok" }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  /api/ai/analyze:
+    post:
+      tags: [AI Analysis]
+      summary: Analyze a submission using AI
+      description: |
+        Sends submission content to AI for analysis. Returns score, feedback, suggestions, 
+        and grading criteria. Updates submission status through workflow.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [submission_id, assignment_id, student_id, content]
+              properties:
+                submission_id: { type: string, example: "sub_199a03419a5_8bualt" }
+                assignment_id: { type: string, example: "gc_asg_01" }
+                student_id: { type: string, example: "gc_user_01" }
+                content: { type: string, description: "Submission text content" }
+      responses:
+        "200":
+          description: Analysis complete
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, analysis, status]
+                properties:
+                  success: { type: boolean }
+                  analysis: { $ref: '#/components/schemas/AIAnalysisResult' }
+                  status: { type: string, example: "pending_approval" }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+        "504":
+          description: Gateway timeout (AI service took too long)
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+
+  # ==== Exams (SCRUM-32) ====
+  /exams:
+    post:
+      tags: [Exams]
+      summary: Create an exam
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, topic]
+              properties:
+                title: { type: string, example: "Machine Learning Final" }
+                topic: { type: string, example: "ML Fundamentals" }
+                class_id: { type: string, nullable: true }
+                difficulty: { $ref: '#/components/schemas/ExamDifficulty' }
+      responses:
+        "201":
+          description: Created
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Exam' }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+    get:
+      tags: [Exams]
+      summary: List exams for current teacher
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExamList' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  /exams/{id}:
+    get:
+      tags: [Exams]
+      summary: Get an exam
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Exam' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+    put:
+      tags: [Exams]
+      summary: Update an exam
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                topic: { type: string }
+                difficulty: { $ref: '#/components/schemas/ExamDifficulty' }
+                status: { $ref: '#/components/schemas/ExamStatus' }
+      responses:
+        "200":
+          description: Updated
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Exam' }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+    delete:
+      tags: [Exams]
+      summary: Delete an exam
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  /exams/{id}/generate-questions:
+    post:
+      tags: [Exams]
+      summary: Generate exam questions using AI
+      description: Uses AI to generate multiple-choice, essay, or other question types
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [topic, difficulty, count]
+              properties:
+                topic: { type: string, example: "Machine Learning" }
+                difficulty: { $ref: '#/components/schemas/ExamDifficulty' }
+                count: { type: integer, minimum: 1, maximum: 50, example: 5 }
+      responses:
+        "200":
+          description: Questions generated
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [questions, generationId]
+                properties:
+                  questions:
+                    type: array
+                    items: { $ref: '#/components/schemas/ExamQuestion' }
+                  generationId: { type: string }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+        "504":
+          description: Gateway timeout
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+
+  /exams/{id}/questions:
+    get:
+      tags: [Exams]
+      summary: Get all questions for an exam
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  questions:
+                    type: array
+                    items: { $ref: '#/components/schemas/ExamQuestion' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  # ==== Teaching Materials (SCRUM-33) ====
+  /teaching-materials:
+    post:
+      tags: [Teaching Materials]
+      summary: Create teaching material
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, topic, material_type]
+              properties:
+                title: { type: string, example: "Python Basics Lesson" }
+                topic: { type: string, example: "Python Programming" }
+                material_type: { $ref: '#/components/schemas/MaterialType' }
+                content: { type: string, nullable: true }
+      responses:
+        "201":
+          description: Created
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TeachingMaterial' }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+    get:
+      tags: [Teaching Materials]
+      summary: List teaching materials for current teacher
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TeachingMaterialList' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  /teaching-materials/{id}:
+    get:
+      tags: [Teaching Materials]
+      summary: Get a teaching material
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TeachingMaterial' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+    put:
+      tags: [Teaching Materials]
+      summary: Update a teaching material
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                topic: { type: string }
+                material_type: { $ref: '#/components/schemas/MaterialType' }
+                content: { type: string, nullable: true }
+                status: { $ref: '#/components/schemas/MaterialStatus' }
+      responses:
+        "200":
+          description: Updated
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TeachingMaterial' }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+    delete:
+      tags: [Teaching Materials]
+      summary: Delete a teaching material
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  /teaching-materials/generate:
+    post:
+      tags: [Teaching Materials]
+      summary: Generate teaching material using AI
+      description: Uses AI to generate lesson plans, worksheets, presentations, etc.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [topic, material_type]
+              properties:
+                topic: { type: string, example: "Python Programming Basics" }
+                material_type: { $ref: '#/components/schemas/MaterialType' }
+                target_audience: { type: string, nullable: true, example: "High school students" }
+      responses:
+        "200":
+          description: Material generated
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [material, sections, generationId]
+                properties:
+                  material: { $ref: '#/components/schemas/TeachingMaterial' }
+                  sections:
+                    type: array
+                    items: { $ref: '#/components/schemas/MaterialSection' }
+                  generationId: { type: string }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+        "504":
+          description: Gateway timeout
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+
+  /teaching-materials/{id}/sections:
+    get:
+      tags: [Teaching Materials]
+      summary: Get sections for a teaching material
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sections:
+                    type: array
+                    items: { $ref: '#/components/schemas/MaterialSection' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  # ==== Original endpoints ====
+  /submissions:
+    get:
+      tags: [Submissions]
+      summary: List submissions
+      parameters:
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/pageSize'
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Next-Cursor:
+              schema: { type: string }
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmissionList' }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+    post:
+      tags: [Submissions]
+      summary: Create a submission
+      description: >
+        Upload a file (pdf, docx, jpg, png — max 10MB) **or** provide `editorText` (UTF-8).
+        Returns a minimal ack with parsing/ocr status.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [assignmentId, studentId]
+              properties:
+                assignmentId: { type: string }
+                studentId: { type: string }
+                grade:
+                  type: string
+                  nullable: true
+                  description: Optional, used in storage path grouping
+                file:
+                  type: string
+                  format: binary
+                  description: One of `file` **or** `editorText` must be provided
+                editorText:
+                  type: string
+                  description: Alternative to `file`; plain text
+          application/json:
+            schema:
+              type: object
+              required: [assignmentId, studentId]
+              properties:
+                assignmentId: { type: string }
+                studentId: { type: string }
+                editorText: { type: string, description: "Plain text alternative to file upload" }
+      responses:
+        "201":
+          description: Created
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmissionCreated' }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "413":
+          description: Payload too large (max 10MB)
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        "415":
+          description: Unsupported media type
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  /submissions/{id}:
+    get:
+      tags: [Submissions]
+      summary: Get a submission
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Submission' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  /submissions/{id}/artifact:
+    get:
+      tags: [Submissions]
+      summary: Get a locator for the original artifact
+      description: >
+        Returns either a 302 redirect to a time-limited URL (Azure) or the file itself (local dev).
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "302":
+          description: Redirect to download URL
+          headers:
+            Location:
+              description: Temporary download URL
+              schema: { type: string, format: uri }
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+        "200":
+          description: File content (local dev)
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  /courses:
+    get:
+      tags: [Courses]
+      summary: List courses
+      parameters:
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/pageSize'
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Next-Cursor:
+              description: Cursor for next page (empty or omitted if end)
+              schema: { type: string }
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CourseList' }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  /users:
+    get:
+      tags: [Users]
+      summary: List users
+      parameters:
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/pageSize'
+        - in: query
+          name: role
+          schema: { $ref: '#/components/schemas/UserRole' }
+          description: Filter by role
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Next-Cursor:
+              schema: { type: string }
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserList' }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  /assignments:
+    get:
+      tags: [Assignments]
+      summary: List assignments
+      parameters:
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/pageSize'
+        - in: query
+          name: courseId
+          schema: { type: string, nullable: true }
+          description: Restrict to a specific course
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Next-Cursor:
+              schema: { type: string }
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentList' }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+  /grades:
+    get:
+      tags: [Grades]
+      summary: List grades
+      parameters:
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/pageSize'
+        - in: query
+          name: assignmentId
+          schema: { type: string, nullable: true }
+          description: Restrict to a specific assignment
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Next-Cursor:
+              schema: { type: string }
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GradeList' }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "429": { $ref: '#/components/responses/TooManyRequests' }
+
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: Ocp-Apim-Subscription-Key
+    XApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+
+  headers:
+    X-Correlation-Id:
+      description: Correlation ID (set/echoed by gateway/backend)
+      schema: { type: string }
+
+
+  parameters:
+    cursor:
+      in: query
+      name: cursor
+      description: Cursor for pagination
+      schema: { type: string, nullable: true }
+    pageSize:
+      in: query
+      name: pageSize
+      description: Number of items per page (default 50, max 200)
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+
+
+  responses:
+    Forbidden:
+      description: Authenticated but not allowed (invalid API key or insufficient role)
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    BadRequest:
+      description: Invalid request
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Missing or invalid credentials (API key and/or Bearer token)
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    TooManyRequests:
+      description: Rate limit exceeded
+      headers:
+        Retry-After:
+          schema: { type: integer, description: "Seconds until a new request can be made" }
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Resource not found
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+
+  schemas:
+    # ==== Errors ====
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        correlationId: { type: string, nullable: true }
+        details:
+          type: object
+          additionalProperties: true
+
+
+    # ==== Meta / Lossless ====
+    MetaLms:
+      type: object
+      properties:
+        provider:
+          type: string
+          description: LMS source (e.g., google-classroom, vklass, unikum)
+          example: google-classroom
+        fields:
+          type: object
+          additionalProperties: true
+          description: Arbitrary LMS-specific fields (lossless surface)
+
+
+    # ==== AI Analysis (SCRUM-28) ====
+    AIAnalysisResult:
+      type: object
+      required: [score, feedback, suggestions, gradingCriteria]
+      properties:
+        score:
+          type: integer
+          minimum: 0
+          maximum: 100
+          example: 85
+        feedback:
+          type: string
+          example: "Good work! Consider adding more examples."
+        suggestions:
+          type: array
+          items: { type: string }
+          example: ["Add concrete examples", "Improve structure"]
+        gradingCriteria:
+          type: array
+          items:
+            type: object
+            required: [criterion, score]
+            properties:
+              criterion: { type: string, example: "Content Quality" }
+              score: { type: integer, minimum: 0, maximum: 100, example: 90 }
+
+
+    # ==== Exams (SCRUM-32) ====
+    ExamDifficulty:
+      type: string
+      enum: [easy, medium, hard]
+      default: medium
+
+
+    ExamStatus:
+      type: string
+      enum: [draft, published, archived]
+      default: draft
+
+
+    Exam:
+      type: object
+      required: [id, teacher_id, title, topic, difficulty, status, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        teacher_id: { type: string }
+        class_id: { type: string, nullable: true }
+        title: { type: string, example: "Machine Learning Final" }
+        topic: { type: string, example: "ML Fundamentals" }
+        difficulty: { $ref: '#/components/schemas/ExamDifficulty' }
+        status: { $ref: '#/components/schemas/ExamStatus' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+
+    ExamList:
+      type: object
+      properties:
+        exams:
+          type: array
+          items: { $ref: '#/components/schemas/Exam' }
+
+
+    QuestionType:
+      type: string
+      enum: [multiple_choice, short_answer, essay, true_false]
+
+
+    ExamQuestion:
+      type: object
+      required: [id, exam_id, question_text, question_type, points, order_index, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        exam_id: { type: string, format: uuid }
+        question_text: { type: string }
+        question_type: { $ref: '#/components/schemas/QuestionType' }
+        options:
+          type: array
+          items: { type: string }
+          nullable: true
+          description: Options for multiple choice questions
+        correct_answer: { type: string, nullable: true }
+        explanation: { type: string, nullable: true }
+        points: { type: integer, minimum: 1, default: 5 }
+        order_index: { type: integer, minimum: 1 }
+        created_at: { type: string, format: date-time }
+
+
+    # ==== Teaching Materials (SCRUM-33) ====
+    MaterialType:
+      type: string
+      enum: [lesson_plan, worksheet, presentation, study_guide, activity]
+
+
+    MaterialStatus:
+      type: string
+      enum: [draft, published, archived]
+      default: draft
+
+
+    TeachingMaterial:
+      type: object
+      required: [id, teacher_id, title, topic, material_type, ai_generated, status, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        teacher_id: { type: string }
+        title: { type: string, example: "Python Basics Lesson Plan" }
+        topic: { type: string, example: "Python Programming" }
+        material_type: { $ref: '#/components/schemas/MaterialType' }
+        content: { type: string, nullable: true }
+        ai_generated: { type: boolean }
+        status: { $ref: '#/components/schemas/MaterialStatus' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+
+    TeachingMaterialList:
+      type: object
+      properties:
+        materials:
+          type: array
+          items: { $ref: '#/components/schemas/TeachingMaterial' }
+
+
+    MaterialSection:
+      type: object
+      required: [id, material_id, title, content, order_index, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        material_id: { type: string, format: uuid }
+        title: { type: string, example: "Introduction" }
+        content: { type: string }
+        duration_minutes: { type: integer, nullable: true, example: 10 }
+        order_index: { type: integer, minimum: 1 }
+        created_at: { type: string, format: date-time }
+
+
+    # ==== Users ====
+    UserRole:
+      type: string
+      enum: [student, teacher, admin]
+
+
+    User:
+      type: object
+      required: [id, role, source]
+      properties:
+        id: { type: string }
+        role: { $ref: '#/components/schemas/UserRole' }
+        givenName: { type: string, nullable: true }
+        familyName: { type: string, nullable: true }
+        email: { type: string, format: email, nullable: true }
+        source: { type: string, example: google-classroom }
+        externalId: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time, nullable: true }
+        updatedAt: { type: string, format: date-time, nullable: true }
+        meta:
+          type: object
+          properties:
+            lms: { $ref: '#/components/schemas/MetaLms' }
+      example:
+        id: "gc_user_42"
+        role: "teacher"
+        givenName: "Ada"
+        familyName: "Lovelace"
+        email: "ada@example.edu"
+        source: "google-classroom"
+        externalId: "42"
+
+
+    UserList:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/User' }
+        count: { type: integer }
+
+
+    # ==== Courses ====
+    Course:
+      type: object
+      required: [id, title, source]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        code: { type: string, nullable: true }
+        period: { type: string, nullable: true }
+        teacherIds:
+          type: array
+          items: { type: string }
+        source: { type: string, example: google-classroom }
+        externalId: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time, nullable: true }
+        updatedAt: { type: string, format: date-time, nullable: true }
+        meta:
+          type: object
+          properties:
+            lms: { $ref: '#/components/schemas/MetaLms' }
+      example:
+        id: "gc_123"
+        title: "Matematik 7A"
+        teacherIds: ["gc_user_42"]
+        source: "google-classroom"
+        externalId: "123"
+        meta: { lms: { provider: "google-classroom", fields: { room: "A12" } } }
+
+
+    CourseList:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Course' }
+        count: { type: integer }
+
+
+    # ==== Assignments ====
+    AssignmentStatus:
+      type: string
+      enum: [draft, published, closed]
+
+
+    Assignment:
+      type: object
+      required: [id, courseId, title, source]
+      properties:
+        id: { type: string }
+        courseId: { type: string }
+        title: { type: string }
+        description: { type: string, nullable: true }
+        dueAt: { type: string, format: date-time, nullable: true }
+        status: { $ref: '#/components/schemas/AssignmentStatus' }
+        source: { type: string, example: google-classroom }
+        externalId: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time, nullable: true }
+        updatedAt: { type: string, format: date-time, nullable: true }
+        meta:
+          type: object
+          properties:
+            lms: { $ref: '#/components/schemas/MetaLms' }
+      example:
+        id: "gc_asg_9"
+        courseId: "gc_123"
+        title: "Veckans uppgift"
+        dueAt: "2025-10-05T12:00:00Z"
+        status: "published"
+        source: "google-classroom"
+        externalId: "9"
+
+
+    AssignmentList:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Assignment' }
+        count: { type: integer }
+
+
+    # ==== Grades ====
+    GradeStatus:
+      type: string
+      enum: [graded, pending]
+
+
+    Grade:
+      type: object
+      required: [id, assignmentId, studentId, source]
+      properties:
+        id: { type: string }
+        assignmentId: { type: string }
+        studentId: { type: string }
+        score: { type: number, nullable: true }
+        scale: { type: string, nullable: true, example: 'points|percentage|A-F' }
+        status: { $ref: '#/components/schemas/GradeStatus' }
+        source: { type: string, example: google-classroom }
+        externalId: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time, nullable: true }
+        updatedAt: { type: string, format: date-time, nullable: true }
+        meta:
+          type: object
+          properties:
+            lms: { $ref: '#/components/schemas/MetaLms' }
+      example:
+        id: "gc_grade_55"
+        assignmentId: "gc_asg_9"
+        studentId: "gc_user_7"
+        score: 18
+        scale: "points"
+        status: "graded"
+        source: "google-classroom"
+        externalId: "55"
+
+
+    GradeList:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Grade' }
+        count: { type: integer }
+
+
+    # ==== Submissions ====
+    SubmissionStatus:
+      type: string
+      enum: [received, error, deleted, submitted, ai_analyzed, pending_approval, approved, rejected]
+      description: |
+        - received: Initial state after upload
+        - submitted: Ready for analysis
+        - ai_analyzed: AI analysis complete
+        - pending_approval: Awaiting teacher review
+        - approved: Teacher approved AI analysis
+        - rejected: Teacher rejected, needs revision
+        - error: Processing error
+        - deleted: Soft deleted
+
+    ExtractionStatus:
+      type: string
+      enum: [parsed, pending_ocr]
+
+    Submission:
+      type: object
+      required:
+        - id
+        - assignmentId
+        - studentId
+        - mime
+        - size
+        - status
+        - extractionStatus
+        - ocrRequired
+      properties:
+        id: { type: string }
+        assignmentId: { type: string }
+        studentId: { type: string }
+        classId: { type: string, nullable: true }
+        mime: { type: string }
+        size: { type: integer }
+        status: { $ref: '#/components/schemas/SubmissionStatus' }
+        extractionStatus: { $ref: '#/components/schemas/ExtractionStatus' }
+        ocrRequired: { type: boolean }
+        extractedText: { type: string, nullable: true }
+        storagePath:
+          type: string
+          description: Blob path
+        createdAt: { type: string, format: date-time, nullable: true }
+        updatedAt: { type: string, format: date-time, nullable: true }
+        meta:
+          type: object
+          properties:
+            lms: { $ref: '#/components/schemas/MetaLms' }
+      example:
+        id: "sub_2f6e..."
+        assignmentId: "gc_asg_9"
+        studentId: "gc_user_7"
+        classId: "7A"
+        mime: "application/pdf"
+        size: 524288
+        status: "ai_analyzed"
+        extractionStatus: "parsed"
+        ocrRequired: false
+        extractedText: "Submission content..."
+        storagePath: "class/7A/gc_asg_9/sub_2f6e.../original.pdf"
+        createdAt: "2025-09-29T08:00:00Z"
+        updatedAt: "2025-09-29T08:00:00Z"
+
+    SubmissionCreated:
+      type: object
+      required: [submissionId, status, extractionStatus, ocrRequired]
+      properties:
+        submissionId: { type: string }
+        status: { $ref: '#/components/schemas/SubmissionStatus' }
+        extractionStatus: { $ref: '#/components/schemas/ExtractionStatus' }
+        ocrRequired: { type: boolean }
+      example:
+        submissionId: "sub_2f6e..."
+        status: "received"
+        extractionStatus: "pending_ocr"
+        ocrRequired: true
+
+    SubmissionList:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Submission' }
+        count: { type: integer }

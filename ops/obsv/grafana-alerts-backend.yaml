@@ -1,0 +1,175 @@
+apiVersion: 1
+groups:
+    - orgId: 1
+      name: backend-alerts
+      folder: Alerts
+      interval: 1m
+      rules:
+        - uid: df24dm0ztjfuoa
+          title: High 5xx rate (>2%)
+          condition: C
+          data:
+            - refId: A
+              queryType: instant
+              relativeTimeRange:
+                from: 600
+                to: 0
+              datasourceUid: ff1u07jq30n40d
+              model:
+                editorMode: code
+                expr: |
+                    100 * sum(rate({job="backend",status=~"5.."}[5m])) / sum(rate({job="backend"}[5m]))
+                intervalMs: 1000
+                maxDataPoints: 43200
+                queryType: instant
+                refId: A
+            - refId: B
+              relativeTimeRange:
+                from: 600
+                to: 0
+              datasourceUid: __expr__
+              model:
+                conditions:
+                    - evaluator:
+                        params: []
+                        type: gt
+                      operator:
+                        type: and
+                      query:
+                        params:
+                            - B
+                      reducer:
+                        params: []
+                        type: last
+                      type: query
+                datasource:
+                    type: __expr__
+                    uid: __expr__
+                expression: A
+                intervalMs: 1000
+                maxDataPoints: 43200
+                reducer: last
+                refId: B
+                type: reduce
+            - refId: C
+              relativeTimeRange:
+                from: 600
+                to: 0
+              datasourceUid: __expr__
+              model:
+                conditions:
+                    - evaluator:
+                        params:
+                            - 0
+                        type: gt
+                      operator:
+                        type: and
+                      query:
+                        params:
+                            - C
+                      reducer:
+                        params: []
+                        type: last
+                      type: query
+                datasource:
+                    type: __expr__
+                    uid: __expr__
+                expression: B
+                intervalMs: 1000
+                maxDataPoints: 43200
+                refId: C
+                type: threshold
+          noDataState: KeepLast
+          execErrState: Alerting
+          for: 5m
+          annotations:
+            description: "Denna alert triggas om andelen 5xx-svar för backend-jobbet är högre än 2% under en 5-minutersperiod. \nIndikerar potentiellt serverfel i applikationen."
+            summary: 5xx error rate över 2% under 5 minuter
+          labels:
+            alertname: high_5xx_rate
+            service: backend
+          isPaused: false
+        - uid: df24gtdujcbggf
+          title: Readiness endpoint down
+          condition: C
+          data:
+            - refId: A
+              queryType: instant
+              relativeTimeRange:
+                from: 600
+                to: 0
+              datasourceUid: ff1u07jq30n40d
+              model:
+                editorMode: code
+                expr: |
+                    count_over_time({job="backend"} |= "/ready" | json | status >= 500 [5m])
+                intervalMs: 1000
+                maxDataPoints: 43200
+                queryType: instant
+                refId: A
+            - refId: B
+              relativeTimeRange:
+                from: 600
+                to: 0
+              datasourceUid: __expr__
+              model:
+                conditions:
+                    - evaluator:
+                        params: []
+                        type: gt
+                      operator:
+                        type: and
+                      query:
+                        params:
+                            - B
+                      reducer:
+                        params: []
+                        type: last
+                      type: query
+                datasource:
+                    type: __expr__
+                    uid: __expr__
+                expression: A
+                intervalMs: 1000
+                maxDataPoints: 43200
+                reducer: last
+                refId: B
+                type: reduce
+            - refId: C
+              relativeTimeRange:
+                from: 600
+                to: 0
+              datasourceUid: __expr__
+              model:
+                conditions:
+                    - evaluator:
+                        params:
+                            - -1
+                        type: gt
+                      operator:
+                        type: and
+                      query:
+                        params:
+                            - C
+                      reducer:
+                        params: []
+                        type: last
+                      type: query
+                datasource:
+                    type: __expr__
+                    uid: __expr__
+                expression: B
+                intervalMs: 1000
+                maxDataPoints: 43200
+                refId: C
+                type: threshold
+          noDataState: NoData
+          execErrState: Error
+          for: 5m
+          annotations:
+            description: Denna alert triggas om /ready ger fel (status 500 eller saknas) i backend-loggar under 5 min.
+            summary: Readiness endpoint (/ready) är onåbar
+          labels:
+            alertname: ready_unavailable
+            service: backend
+          isPaused: false

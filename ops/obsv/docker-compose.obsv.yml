@@ -1,0 +1,52 @@
+name: obsv
+
+services:
+  loki:
+    image: grafana/loki:2.9.8
+    container_name: obsv_loki
+    # inbyggd defaultkonfig i imagen
+    # (den funkar single-process och skriver till /loki)
+    command: -config.file=/etc/loki/local-config.yaml 
+    ports:
+      - "3100:3100"
+    volumes:
+      - loki_data:/loki
+    restart: unless-stopped
+
+  promtail:
+    image: grafana/promtail:2.9.8
+    container_name: obsv_promtail
+    depends_on:
+      - loki
+    command: -config.file=/etc/promtail/config.yml
+    volumes:
+      # Minimal, stabil promtail-config 
+      - ./promtail-config.yml:/etc/promtail/config.yml:ro
+      # Backend skriver hit:
+      - ../../logs:/var/log/app:ro
+      # Promtails positionsfil
+      - ./positions:/positions
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: obsv_grafana
+    ports:
+      - "3002:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_PATHS_PROVISIONING=/etc/grafana/provisioning
+      - GF_SERVER_ROOT_URL=%(protocol)s://%(domain)s:%(http_port)s/
+    depends_on:
+      - loki
+    volumes:
+    - grafana_data:/var/lib/grafana
+    - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+    - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+    - ./grafana/dashboards:/var/lib/grafana/dashboards:ro 
+    restart: unless-stopped
+
+volumes:
+  grafana_data:
+  loki_data:
